@@ -65,7 +65,7 @@ func initGame() ([]Segment, [][]Cell) {
 			}
 		}
 	}
-	snake := make([]Segment, 7, 1024)
+	snake := make([]Segment, 7)
 	midX := boardSizeX/2
 	midY := boardSizeY/2
 	for i := range snake {
@@ -157,10 +157,10 @@ func floodFill(board [][]Cell) bool {
 func fill(x, y int, board [][]Cell, floodGrid [][]bool) {
 	log.Printf("Checking %d, %d", x, y)
 	if floodGrid[y][x] == true || !board[y][x].Clear {
-		log.Println("Not true.\n")
+		log.Println("Not true.")
 		return
 	}
-	log.Println("True.\n")
+	log.Println("True.")
 	floodGrid[y][x] = true
 	if y - 1 >= 0 {
 		fill(x, y-1, board, floodGrid)
@@ -176,10 +176,30 @@ func fill(x, y int, board [][]Cell, floodGrid [][]bool) {
 	}
 }
 
-func moveSnake(snake []Segment, board [][]Cell, lastDir *int, gameOverC chan bool) {
+// Only the movement goroutine touches the snake, even when append reallocates it.
+func waitForMove(snake []Segment, turns <-chan int, tick <-chan time.Time) bool {
+	lastDir := snake[0].Dir
+	for {
+		select {
+		case dir, ok := <-turns:
+			if !ok {
+				return false
+			}
+			if dir != (lastDir+2)%4 {
+				snake[0].Dir = dir
+			}
+		case <-tick:
+			return true
+		}
+	}
+}
+
+func moveSnake(snake []Segment, board [][]Cell, turns <-chan int, gameOverC chan<- bool) {
+	defer close(gameOverC)
 	score := uint64(0)
 	renderScore(score)
 	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	food := false
 	for {
 		if !food {
@@ -255,7 +275,6 @@ func moveSnake(snake []Segment, board [][]Cell, lastDir *int, gameOverC chan boo
 							break
 						}
 						gameOver(snake, board)
-						gameOverC <- true
 						return
 					}
 				}
@@ -267,9 +286,10 @@ func moveSnake(snake []Segment, board [][]Cell, lastDir *int, gameOverC chan boo
 		for j := len(snake) - 1; j > 0; j-- {
 			snake[j].Dir = snake[j-1].Dir
 		}
-		*lastDir = snake[0].Dir
 		termbox.Flush()
-		<-ticker.C
+		if !waitForMove(snake, turns, ticker.C) {
+			return
+		}
 	}
 }
 
@@ -309,70 +329,42 @@ OutsideGameLoop:
 
 func gameLoop() {
 	snake, board := initGame()
-	lastDir := snake[0].Dir
-	gameOverC := make(chan bool, 1)
-	go moveSnake(snake, board, &lastDir, gameOverC)
+	turns := make(chan int)
+	defer close(turns)
+	gameOverC := make(chan bool)
+	go moveSnake(snake, board, turns, gameOverC)
 	for {
 		select {
 		case <-gameOverC:
 			return
 		default:
-			switch ev := termbox.PollEvent(); ev.Type {
-			case termbox.EventKey:
-				if ev.Ch == 0 { //not letter key
-					switch ev.Key {
-					case termbox.KeyArrowUp:
-						if lastDir != 2 {
-							snake[0].Dir = 0
-						}
-						break
-					case termbox.KeyArrowRight:
-						if lastDir != 3 {
-							snake[0].Dir = 1
-						}
-						break
-					case termbox.KeyArrowDown:
-						if lastDir != 0 {
-							snake[0].Dir = 2
-						}
-						break
-					case termbox.KeyArrowLeft:
-						if lastDir != 1 {
-							snake[0].Dir = 3
-						}
-						break
-					case termbox.KeyCtrlC:
-						return
-					}
-				} else {
-					switch ev.Ch {
-					case 'w':
-						if lastDir != 2 {
-							snake[0].Dir = 0
-						}
-						break
-					case 'd':
-						if lastDir != 3 {
-							snake[0].Dir = 1
-						}
-						break
-					case 's':
-						if lastDir != 0 {
-							snake[0].Dir = 2
-						}
-						break
-					case 'a':
-						if lastDir != 1 {
-							snake[0].Dir = 3
-						}
-						break
-					}
-				}
-				break
-			case termbox.EventError:
-				log.Panic(ev.Err)
-				break
-			}
+		}
+		ev := termbox.PollEvent()
+		if ev.Type == termbox.EventError {
+			log.Panic(ev.Err)
+		}
+		if ev.Type != termbox.EventKey {
+			continue
+		}
+		var dir int
+		switch {
+		case ev.Key == termbox.KeyCtrlC:
+			return
+		case ev.Key == termbox.KeyArrowUp || ev.Ch == 'w':
+			dir = 0
+		case ev.Key == termbox.KeyArrowRight || ev.Ch == 'd':
+			dir = 1
+		case ev.Key == termbox.KeyArrowDown || ev.Ch == 's':
+			dir = 2
+		case ev.Key == termbox.KeyArrowLeft || ev.Ch == 'a':
+			dir = 3
+		default:
+			continue
+		}
+		select {
+		case turns <- dir:
+		case <-gameOverC:
+			return
 		}
 	}
 }
